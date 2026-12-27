@@ -1,7 +1,6 @@
 # parallel-cc
 
 [![Follow on X](https://img.shields.io/twitter/follow/FrankBria18044?style=social)](https://x.com/FrankBria18044)
-[![Version](https://img.shields.io/badge/version-2.1.0-blue.svg)](https://github.com/frankbria/parallel-cc)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D20.0.0-brightgreen.svg)](https://nodejs.org/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.7-blue.svg)](https://www.typescriptlang.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
@@ -11,7 +10,7 @@
 **parallel-cc** enables both interactive and autonomous Claude Code workflows:
 - **Local mode**: Parallel worktree coordination for interactive development
 - **E2B Sandbox mode**: Long-running autonomous execution in isolated cloud VMs
-- **Parallel Sandbox mode** (NEW): Execute multiple tasks simultaneously across sandboxes
+- **Parallel Sandbox mode**: Execute multiple tasks simultaneously across sandboxes
 
 ## Table of Contents
 
@@ -38,7 +37,7 @@
 ### Local Parallel Sessions
 - **Automatic worktree creation** - No manual setup required
 - **SQLite-based coordination** - Fast, reliable session tracking
-- **Auto-cleanup** - Worktrees removed when sessions end
+- **Auto-cleanup** - A session's worktree and its branch are removed when the session ends (see [How Sessions Work](#how-sessions-work))
 - **Heartbeat monitoring** - Detect and clean up stale sessions
 - **Zero configuration** - Works out of the box
 - **Merge detection** - Know when parallel branches are merged
@@ -46,13 +45,13 @@
 - **MCP integration** - Claude can query session status and assist with rebases
 - **File claims** - Coordinate exclusive/shared file access across parallel sessions
 - **Conflict resolution** - Track and resolve semantic, structural, and concurrent edit conflicts
-- **Auto-fix suggestions** - AI-generated conflict resolutions with confidence scores
+- **Auto-fix suggestions** - Rule-based conflict resolutions (merge strategies plus AST analysis) with confidence scores
 - **AST analysis** - Deep semantic conflict detection using abstract syntax trees
 
 ### E2B Sandbox Execution
 - **Cloud sandboxes** - Execute Claude Code in isolated E2B VMs
-- **Long-running tasks** - Up to 1 hour of uninterrupted execution
-- **Security hardened** - Shell injection prevention, input validation, resource cleanup
+- **Long-running tasks** - 60-minute sandbox timeout by default
+- **Input checks** - Shell escaping for commit messages and branch names, input validation, resource cleanup
 - **Intelligent file sync** - Compressed upload/download with selective sync
 - **Cross-process reconnection** - Access sandboxes created in separate CLI invocations
 - **Full CLI control** - Run, monitor, download, and kill sandbox sessions
@@ -61,14 +60,14 @@
 - **Git Live mode** - Push directly to remote and create PRs automatically
 - **Dual authentication** - Support for both API key and OAuth methods
 
-### Parallel Sandbox Execution (NEW in v2.1)
+### Parallel Sandbox Execution
 - **Multi-task execution** - Run multiple tasks simultaneously across E2B sandboxes
 - **Configurable concurrency** - Control max parallel sandboxes (default: 3)
 - **Fail-fast mode** - Stop all tasks on first failure
 - **Progress monitoring** - Real-time status updates for each task
 - **Per-task isolation** - Each task gets its own worktree and sandbox
 - **Result aggregation** - Summary reports with timing and success metrics
-- **Time savings** - Execute tasks in parallel vs sequentially
+- **Concurrent runs** - Tasks run side by side instead of one after another
 
 ## The Problem
 
@@ -100,6 +99,7 @@ When you open multiple Claude Code sessions in the same repository, they can ste
 ## Requirements
 
 - **Node.js** 20+
+- **git** and the **Claude Code CLI** (`claude`)
 - **[gtr](https://github.com/coderabbitai/git-worktree-runner)** - Git worktree management
 - **jq** - JSON parsing in wrapper script
 
@@ -136,9 +136,11 @@ Use `./scripts/install.sh --all` to install everything automatically:
 **Custom installation directory:**
 ```bash
 export PARALLEL_CC_INSTALL_DIR="$HOME/bin"
-export PARALLEL_CC_DATA_DIR="$HOME/.config/parallel-cc"
 ./scripts/install.sh
 ```
+
+`PARALLEL_CC_DATA_DIR` only changes where the install script creates its data folder. The CLI always keeps its
+database at `~/.parallel-cc/coordinator.db`.
 
 **Uninstall:**
 ```bash
@@ -212,7 +214,7 @@ claude  # Automatically gets a worktree!
 #         Path: /home/user/projects/myrepo-worktrees/parallel-m4x2k9...
 ```
 
-That's it! Each session is isolated. When you're done, just exit claude normally - the worktree is cleaned up automatically.
+That's it! Each session is isolated. When you exit a worktree session, its worktree and branch are removed, so push or merge your commits first (see [Merging Work from Worktrees](#merging-work-from-worktrees)).
 
 ## CLI Commands
 
@@ -233,8 +235,8 @@ parallel-cc install --mcp                # Configure MCP server in Claude settin
 parallel-cc install --status             # Check installation status
 
 # Database management
-parallel-cc migrate                      # Migrate to latest version (1.0.0)
-parallel-cc migrate --version 1.0.0      # Migrate to specific version
+parallel-cc migrate                      # Migrate to the latest schema (1.1.0)
+parallel-cc migrate --version 1.0.0      # Migrate to a specific version (0.5.0, 1.0.0 or 1.1.0)
 ```
 
 ### Session Management
@@ -291,14 +293,14 @@ parallel-cc sandbox run --repo . --prompt "Fix #42" --git-live --branch feature/
 # Monitoring & control
 parallel-cc sandbox logs --session-id <id>       # View sandbox logs
 parallel-cc sandbox logs --session-id <id> --follow  # Stream logs in real-time
-parallel-cc sandbox download --session-id <id>   # Download results without terminating
+parallel-cc sandbox download --session-id <id> --output <dir>  # Download results without terminating
 parallel-cc sandbox kill --session-id <id>       # Terminate running sandbox
 
 # Testing
 parallel-cc sandbox run --dry-run --repo .       # Test setup without execution
 ```
 
-### Parallel Sandbox Execution (NEW in v2.1)
+### Parallel Sandbox Execution
 ```bash
 # Execute multiple tasks in parallel
 parallel-cc sandbox run --repo . --multi --task "Implement auth" --task "Add tests" --task "Update docs"
@@ -333,8 +335,13 @@ parallel-cc templates show <name>        # Show template details
 1. **First session** in a repo gets the main repository
 2. **Subsequent sessions** automatically get a new worktree
 3. **Heartbeats** track active sessions (optional PostToolUse hook)
-4. **Stale detection** cleans up crashed sessions after 10 minutes
-5. **Auto-cleanup** removes worktrees when sessions end
+4. **Stale detection**: when a session has had no heartbeat for 10 minutes and its process is gone, the next
+   `register` (or `parallel-cc cleanup`) removes it
+5. **Auto-cleanup**: when a worktree session ends, the wrapper runs `parallel-cc release`, which calls
+   `gtr rm <worktree> --delete-branch --yes`. Current gtr refuses to remove a worktree with uncommitted changes,
+   but a clean worktree is removed and its branch force-deleted (`git branch -D`), even if it holds commits that
+   were never pushed or merged. This is on by default (`autoCleanupWorktrees` in `src/types.ts`); there is no
+   CLI or config setting to turn it off.
 
 ## Configuration
 
@@ -351,7 +358,7 @@ Default config (in `src/types.ts`):
 
 ## Merging Work from Worktrees
 
-After working in a worktree, you'll want to merge your changes:
+Do this **before you exit** the session in the worktree: on exit, the worktree's branch is deleted.
 
 ```bash
 # In the worktree, commit your changes
@@ -377,8 +384,8 @@ Run autonomous Claude Code sessions in isolated cloud sandboxes for truly hands-
 # Prerequisites: E2B account and API key
 export E2B_API_KEY="your-key-here"
 
-# One-time setup: Migrate database to v1.0.0 for E2B features
-parallel-cc migrate --version 1.0.0
+# One-time setup: migrate the database (adds the E2B and budget tables)
+parallel-cc migrate
 
 # Step 1: Plan interactively (local)
 cd ~/projects/myrepo
@@ -387,25 +394,25 @@ git commit PLAN.md -m "plan: feature implementation"
 
 # Step 2: Execute autonomously (E2B sandbox)
 parallel-cc sandbox run --repo . --prompt "Execute PLAN.md with TDD approach"
-# Walk away - Claude works unattended for 30+ minutes in isolated sandbox
+# Claude works unattended until it finishes or the sandbox times out (60 minutes by default)
 
-# Step 3: Review results
-cd parallel-e2b-abc123  # worktree with completed work
-git diff main
-pytest tests/  # verify locally
-git push origin HEAD:feature/my-feature
+# Step 3: Review results where the run printed them ("Worktree: <path>")
+git status && git diff   # changes arrive uncommitted unless you passed --branch
+pytest tests/            # verify locally
 ```
 
 ### Why E2B Sandboxes?
 
-- **Truly Autonomous**: Execute long-running tasks (up to 1 hour) without supervision
-- **Safe Execution**: Sandboxes run with `--dangerously-skip-permissions` safely in isolated VMs
+- **Unattended**: Execute long-running tasks (60-minute sandbox timeout by default) without supervision
+- **No permission prompts**: Claude runs with `--dangerously-skip-permissions` inside the sandbox. The VM keeps it
+  off your machine, but whatever you send in is reachable from it: your repo, `ANTHROPIC_API_KEY` or your
+  `~/.claude/.credentials.json` (OAuth mode), and any SSH key, npm token or `GITHUB_TOKEN` you pass
 - **Plan-Driven**: Claude autonomously follows PLAN.md or custom prompts step-by-step
 - **Real-Time Monitoring**: Stream output and check progress anytime
-- **Cost-Effective**: ~$0.10/hour for E2B compute time
-- **Git Integration**: Results automatically committed in worktrees for easy review
+- **Cost estimates**: parallel-cc estimates spend at $0.10/hour by default (`e2bHourlyRate`); check E2B's current pricing
+- **Git Integration**: Results downloaded as uncommitted changes, or committed on a branch with `--branch`
 
-### Parallel Sandbox Execution (NEW in v2.1)
+### Parallel Sandbox Execution
 
 Execute multiple tasks simultaneously across E2B sandboxes for maximum throughput.
 
@@ -459,12 +466,17 @@ parallel-results/
 ```
 
 **Benefits:**
-- **Time Savings**: Run 3 one-hour tasks in ~1 hour instead of ~3 hours
+- **Concurrency**: Up to `--max-concurrent` tasks run at once instead of one after another
 - **Isolation**: Tasks can't interfere with each other
 - **Visibility**: Real-time progress updates for each task
 - **Flexibility**: Mix with other options (auth, templates, budget limits)
 
 ### Branch Management Modes
+
+A sandbox run registers as a session like any other. If no other session holds the repo, results land in your main
+checkout. If another session does, the run gets its own worktree, which goes through the same cleanup when the run
+ends (see [How Sessions Work](#how-sessions-work)). With `--branch`, that can delete the new branch, so run
+sandbox jobs when no other session is active, or use `--git-live`.
 
 **1. Uncommitted Changes (Default)**
 ```bash
@@ -614,9 +626,9 @@ parallel-cc sandbox run \
 2. **E2B API Key**: Set `E2B_API_KEY` environment variable
 3. **Claude Authentication** (choose one):
    - **API Key**: Set `ANTHROPIC_API_KEY` (pay-as-you-go)
-   - **OAuth**: Run `/login` in Claude Code (uses your Pro subscription)
+   - **OAuth**: Run `/login` in Claude Code (uses your Claude subscription; your `~/.claude/.credentials.json` is copied into the sandbox)
 4. **GitHub Token** (for git-live mode): Set `GITHUB_TOKEN` environment variable
-5. **Cost Awareness**: E2B charges ~$0.10/hour for sandbox compute time
+5. **Cost Awareness**: E2B bills for sandbox time; parallel-cc's estimate uses $0.10/hour unless you change `e2bHourlyRate`
 
 See [docs/E2B_GUIDE.md](./docs/E2B_GUIDE.md) for complete setup instructions and troubleshooting.
 See [docs/REFERENCE.md](./docs/REFERENCE.md) for database schema, MCP tools, and technical specifications.
@@ -651,7 +663,7 @@ See [docs/REFERENCE.md](./docs/REFERENCE.md) for database schema, MCP tools, and
 - **Budget Tracking** - Set daily/weekly/monthly spending limits
 - **Config Management** - `config set/get/list` commands for settings
 
-### v1.0.0 - Git Live Mode & Enhanced Branch Management (December 2024)
+### v1.0.0 - Git Live Mode & Enhanced Branch Management (December 2025)
 
 **New Features:**
 - **Git Live Mode** - Autonomous PR creation directly from E2B sandboxes
@@ -689,13 +701,16 @@ See [ROADMAP.md](./ROADMAP.md) for detailed version history and future plans.
 
 ### Current Version: v2.1
 
+v2.1 is the parallel-execution feature set (merged February 2026). `package.json` and `parallel-cc --version` still
+report 2.0.0, and there are no tagged releases; install from source as shown above.
+
 **Core Features:**
 - Parallel worktree coordination with automatic session management
 - SQLite-based session tracking with heartbeat monitoring
-- MCP server integration with 16 tools for Claude Code
+- MCP server integration with 14 tools for Claude Code
 - Branch merge detection and rebase assistance
 - Advanced conflict resolution with AST analysis
-- AI-powered auto-fix suggestions with confidence scoring
+- Rule-based auto-fix suggestions with confidence scoring
 - E2B sandbox integration for autonomous execution
 - Plan-driven workflows with real-time monitoring
 - Git Live mode for autonomous PR creation
@@ -703,7 +718,7 @@ See [ROADMAP.md](./ROADMAP.md) for detailed version history and future plans.
 - SSH key injection for private repositories
 - Budget tracking and cost controls
 - Modern subcommand CLI structure
-- **Parallel sandbox execution (multiple tasks simultaneously)**
+- Parallel sandbox execution (multiple tasks simultaneously)
 
 ### What's Next
 
